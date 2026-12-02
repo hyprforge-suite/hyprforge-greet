@@ -22,6 +22,10 @@ path = "src/main.rs"
 # repository, where cargo fetches the published crates.
 hyprforge-authui = "0.1"
 hyprforge-look = "0.1"
+# The ⏻ at the login screen: which of Reboot and Shut down logind says
+# `yes` to for this session, and doing it. Only the logind client; no
+# other daemon of the suite is needed.
+hyprforge-power = "0.1"
 # The same crate greetd itself uses, so the framing and the JSON tags
 # cannot drift from the daemon's. sync-codec rather than tokio: this
 # talks to greetd from a worker thread, exactly as the lock screen talks
@@ -58,6 +62,11 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
+# `MockMachine` is behind this feature, so the tests that pin when the
+# greeter may act can watch a backend that switches nothing off.
+hyprforge-power = { version = "0.1", features = ["mock"] }
+# The tests that drive `power` through that mock are async.
+tokio = { version = "1.53", features = ["macros", "rt"] }
 tempfile = "3"
 # The live test lists the compositor's globals; nothing else here speaks
 # Wayland directly — iced does, through winit.

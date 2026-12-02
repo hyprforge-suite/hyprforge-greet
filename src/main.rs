@@ -14,10 +14,12 @@
 mod greetd;
 mod ime;
 mod input_method;
+mod power;
 
 use clap::Parser;
 use greetd::{GreetdBackend, Launch};
 use hyprforge_authui::conversation::{self, Conversation, Press, State};
+use hyprforge_authui::scene::{Action, MenuKey, MenuOutcome, PowerAction, PowerControl};
 use hyprforge_authui::Theme;
 use iced::keyboard::{key::Named, Key};
 use iced::{Element, Subscription, Task};
@@ -82,11 +84,13 @@ enum Message {
     /// Both the clock and the authenticator are driven from here: one
     /// needs the time, the other needs somebody to collect its answers.
     Tick,
-    /// Something the screen's pointer targets asked for. The greeter
-    /// offers none of them — no power button, no media — so these are
-    /// never produced; the variant exists because the screen is one
-    /// element for both hosts.
-    Screen,
+    /// Something the screen's pointer targets asked for: the ⏻ and its
+    /// rows. The media buttons are never drawn here, so those never come.
+    Screen(Action),
+    /// What logind just said it would allow.
+    Offered(Vec<PowerAction>),
+    /// Time to ask logind again.
+    AskPower,
 }
 
 struct Greeter {
@@ -118,23 +122,45 @@ struct Greeter {
     /// Whether an input method is mid-composition, which holds keys back
     /// so none is typed twice.
     composition: ime::Composition,
+    /// The ⏻ and its menu. Empty until logind has answered, and empty
+    /// means no ⏻ at all.
+    power: PowerControl,
 }
 
 impl Greeter {
     fn update(&mut self, message: Message) -> Task<Message> {
+        // What this message asks the runtime to do. Set rather than
+        // returned early, so the checks below (the launch, a lost
+        // connection) still run for every message.
+        let mut task = Task::none();
         match message {
             Message::Key(key, text) => {
                 if self.composition.lets_keys_through() {
                     self.pacing.key(std::time::Instant::now());
-                    self.key(key, text)
+                    match self.power.key(menu_key(&key, text.as_deref())) {
+                        MenuOutcome::NotForTheMenu => self.key(key, text),
+                        MenuOutcome::Handled => {}
+                        MenuOutcome::Act(action) => task = self.request(action),
+                    }
                 }
             }
             Message::Ime(said) => {
-                if apply_ime(&mut self.conversation, &mut self.composition, said) {
+                if hear_ime(&mut self.conversation, &mut self.composition, said, self.power.is_open()) {
                     self.pacing.key(std::time::Instant::now());
                 }
             }
-            Message::Screen => {}
+            Message::Screen(Action::TogglePowerMenu) => self.power.toggle(),
+            Message::Screen(Action::Power(action)) => {
+                // Re-checked against what is offered now: the answer may
+                // have changed since the row was drawn.
+                if let Some(action) = self.power.choose(action) {
+                    task = self.request(action);
+                }
+            }
+            // The greeter has no media buttons.
+            Message::Screen(_) => {}
+            Message::Offered(actions) => self.power.offer(actions),
+            Message::AskPower => task = Task::perform(power::ask(), Message::Offered),
             // Collect anything greetd has said. Polling rather than
             // waking on the socket because the clock needs a tick
             // regardless, so there is already something arriving
@@ -188,7 +214,14 @@ impl Greeter {
             self.lost.set(true);
             return iced::exit();
         }
-        Task::none()
+        task
+    }
+
+    /// A power row was chosen: say so, then ask logind. `power::perform`
+    /// does nothing but log unless this is a login-screen session.
+    fn request(&self, action: PowerAction) -> Task<Message> {
+        eprintln!("power: {} requested from the login screen", action.label());
+        Task::perform(power::perform(action), |()| Message::Tick)
     }
 
     fn key(&mut self, key: Key, text: Option<String>) {
@@ -219,11 +252,9 @@ impl Greeter {
             conversation.failures(),
             std::time::Instant::now(),
         );
-        let wanted = match conversation.state() {
-            State::Asking { prompt, .. } => ime::Wanted::On { secret: prompt.secret },
-            _ => ime::Wanted::Off,
-        };
-        ime::ime(hyprforge_authui::screen::view(scene).map(|_| Message::Screen), wanted, Message::Ime).into()
+        scene.power = self.power.scene();
+        let wanted = wanted(conversation.state(), self.power.is_open());
+        ime::ime(hyprforge_authui::screen::view(scene).map(Message::Screen), wanted, Message::Ime).into()
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -247,7 +278,36 @@ impl Greeter {
                 std::time::Duration::from_secs(1)
             })
             .map(|_| Message::Tick),
+            // A greeter can sit for days, and another session logging in
+            // or out changes what logind will allow.
+            iced::time::every(power::EVERY).map(|_| Message::AskPower),
         ])
+    }
+}
+
+/// An iced key press, as the power menu reads it.
+///
+/// Characters come from `text`, never the key (CLAUDE.md: the key is the
+/// unmodified one). A key that produced no text and is not one the menu
+/// names is `Other`, which the menu swallows while open.
+fn menu_key<'a>(key: &Key, text: Option<&'a str>) -> MenuKey<'a> {
+    match key {
+        Key::Named(Named::Tab) => MenuKey::Tab,
+        Key::Named(Named::Escape) => MenuKey::Escape,
+        Key::Named(Named::ArrowUp) => MenuKey::Up,
+        Key::Named(Named::ArrowDown) => MenuKey::Down,
+        Key::Named(Named::Enter) => MenuKey::Enter,
+        _ => text.map_or(MenuKey::Other, MenuKey::Text),
+    }
+}
+
+/// What the input method is asked for. Off while the power menu is open:
+/// fcitx5 is enabled even for secret prompts, and would otherwise commit a
+/// typed `r` into the password behind the menu.
+fn wanted(state: &State, menu_open: bool) -> ime::Wanted {
+    match state {
+        State::Asking { prompt, .. } if !menu_open => ime::Wanted::On { secret: prompt.secret },
+        _ => ime::Wanted::Off,
     }
 }
 
@@ -286,6 +346,26 @@ fn apply_key<B: hyprforge_authui::conversation::Backend>(
         },
     };
     conversation::apply_press(conversation, press);
+}
+
+/// [`apply_ime`], except that while the power menu is open the
+/// composition is still told and only a commit's text is dropped.
+///
+/// The menu is covering the password, so nothing may be typed into it; but
+/// the event that *ends* a composition has to be heard, or the keyboard
+/// stays held back for a composition nobody is making any more — every key
+/// swallowed, the menu's own among them.
+fn hear_ime<B: hyprforge_authui::conversation::Backend>(
+    conversation: &mut Conversation<B>,
+    composition: &mut ime::Composition,
+    said: ime::Said,
+    menu_open: bool,
+) -> bool {
+    if menu_open {
+        composition.hear(&said);
+        return false;
+    }
+    apply_ime(conversation, composition, said)
 }
 
 /// What an input method said, applied to the conversation. True when
@@ -386,13 +466,14 @@ fn main() -> iced::Result {
         lost: std::rc::Rc::clone(&lost),
         pacing: Default::default(),
         composition: Default::default(),
+        power: Default::default(),
     }));
 
     iced::application(
         move || {
             (
                 once.borrow_mut().take().expect("the greeter boots once"),
-                Task::none(),
+                Task::perform(power::ask(), Message::Offered),
             )
         },
         Greeter::update,
@@ -636,5 +717,89 @@ mod tests {
         assert!(apply_ime(&mut c, &mut composition, ime::Said::Commit(ime::Committed("日".into()))));
         c.pump();
         assert_eq!(c.typed(), "日");
+    }
+
+    #[test]
+    fn power_keys_are_read_from_what_was_typed() {
+        // Caps Lock: the key is lowercase, the text is what was typed.
+        assert_eq!(menu_key(&Key::Character("p".into()), Some("P")), MenuKey::Text("P"));
+        assert_eq!(menu_key(&Key::Named(Named::Tab), Some("\t")), MenuKey::Tab);
+        assert_eq!(menu_key(&Key::Named(Named::ArrowDown), None), MenuKey::Down);
+        assert_eq!(menu_key(&Key::Named(Named::ArrowUp), None), MenuKey::Up);
+        assert_eq!(menu_key(&Key::Named(Named::Escape), Some("\u{1b}")), MenuKey::Escape);
+        assert_eq!(menu_key(&Key::Named(Named::Enter), Some("\r")), MenuKey::Enter);
+        assert_eq!(menu_key(&Key::Named(Named::Shift), None), MenuKey::Other);
+    }
+
+    #[test]
+    fn a_stray_enter_submits_the_password_and_never_a_power_action() {
+        let mut power = PowerControl::default();
+        power.offer(vec![PowerAction::Reboot, PowerAction::PowerOff]);
+        let key = menu_key(&Key::Named(Named::Enter), Some("\r"));
+        assert_eq!(power.key(key), MenuOutcome::NotForTheMenu);
+    }
+
+    #[test]
+    fn an_open_power_menu_turns_the_input_method_off() {
+        let mut c = typing();
+        c.pump();
+        assert_eq!(wanted(c.state(), true), ime::Wanted::Off);
+        assert_eq!(wanted(c.state(), false), ime::Wanted::On { secret: true });
+    }
+
+    #[test]
+    fn opening_the_power_menu_mid_composition_never_leaves_the_keyboard_dead() {
+        let mut c = typing();
+        c.pump();
+        let mut composition = ime::Composition::default();
+        let mut power = PowerControl::default();
+        power.offer(vec![PowerAction::Reboot, PowerAction::PowerOff]);
+
+        press(&mut c, &composition, Key::Character("a".into()), Some("a"));
+        hear_ime(&mut c, &mut composition, ime::Said::Composing(true), false);
+        assert!(!composition.lets_keys_through());
+
+        // The ⏻ is clicked: the menu opens, the input method is turned
+        // off, and it says so.
+        power.toggle();
+        hear_ime(&mut c, &mut composition, ime::Said::Composing(false), power.is_open());
+        assert!(composition.lets_keys_through(), "the end of the composition was thrown away");
+        // A commit while the menu is open is heard but never typed.
+        hear_ime(&mut c, &mut composition, ime::Said::Commit(ime::Committed("日".into())), true);
+        assert_eq!(c.typed(), "a", "the password changed behind the menu");
+        // And the menu's own keys still arrive.
+        assert_eq!(power.key(menu_key(&Key::Named(Named::Escape), None)), MenuOutcome::Handled);
+        assert!(!power.is_open());
+    }
+
+    #[test]
+    fn a_password_with_r_and_p_in_it_is_typed_in_full_while_the_menu_is_closed() {
+        let mut c = typing();
+        c.pump();
+        let mut power = PowerControl::default();
+        power.offer(vec![PowerAction::Reboot, PowerAction::PowerOff]);
+        for ch in "rpRP-pr".chars() {
+            let text = ch.to_string();
+            let key = Key::Character(text.to_lowercase().as_str().into());
+            match power.key(menu_key(&key, Some(&text))) {
+                MenuOutcome::NotForTheMenu => apply_key(&mut c, key, Some(text)),
+                other => panic!("a letter was taken by the closed menu: {other:?}"),
+            }
+        }
+        assert_eq!(c.entered(), "rpRP-pr");
+        assert!(!power.is_open());
+    }
+
+    #[test]
+    fn tab_with_nothing_offered_changes_nothing() {
+        let mut c = typing();
+        c.pump();
+        let mut power = PowerControl::default();
+        apply_key(&mut c, Key::Character("a".into()), Some("a".into()));
+        let key = Key::Named(Named::Tab);
+        assert_eq!(power.key(menu_key(&key, Some("\t"))), MenuOutcome::NotForTheMenu);
+        apply_key(&mut c, key, Some("\t".into()));
+        assert!(!power.is_open());
+        assert_eq!(c.entered(), "a");
     }
 }

@@ -47,9 +47,23 @@ greeter itself is doing, never dispatched to the compositor.
 cargo build --release -p hyprforge-greet
 ```
 
-It depends on two other Hyprforge crates, `hyprforge-authui` and
-`hyprforge-look`, published on crates.io,
+It depends on three other Hyprforge crates, `hyprforge-authui`,
+`hyprforge-look` and `hyprforge-power`, published on crates.io,
 so cargo fetches them from there and never needs the main repository. Nothing else here is Hyprforge-specific.
+
+## Restart and shut down
+
+The bottom-right corner has the same ⏻ as the lock screen. Opening it
+(a click, or Tab) shows at most two rows, Reboot (R) and Shut down (P),
+and choosing one is a second, separate input. A row appears only when
+systemd-logind answers `yes` for this session: `challenge` is hidden,
+because there is no polkit agent before anyone has logged in (so with
+another user logged in, the rows go), and a logind that is not answering
+means no ⏻ at all, with no error shown.
+
+The greeter acts only in a session logind calls `greeter`. In any other
+one, such as a nested test compositor inside your own session, it prints
+what it would have done and leaves the machine alone.
 
 ## It cannot read your home directory
 
